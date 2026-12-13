@@ -146,6 +146,22 @@ it), and only then sends the token. Both return values are asserted.
 `input_memory`: one slot of token references, with blocking handoff. Dequeue
 frees the slot; it does not move or copy the tensor, which stays in the store.
 
+**Transfer buffers.** A `transfer_buffer` sits in front of every input memory,
+the layer sink, and the controller's input, after any fork, so each delivery
+crosses its own link. It holds the token for
+`latency_ticks + ceil(modeled_bits / bits_per_tick)` ticks
+(`config/timing.json`), rounded up to whole 20-tick countdown steps, then
+passes it on. The report's `transfer` section sums link-busy ticks per
+invocation and fails the run unless every token crossed a link once per
+registered consumer.
+
+**KV reads.** Attention (`attention_stage`) reads K and V before it computes.
+It counts down `kv_read` ticks for the whole cache after this invocation's
+append, `2 * kv_heads * cache_length * head_dim * 16` bits, using the
+`kv_read` port in `config/timing.json`. Attention refuses to compute unless
+that read was charged and matches the cache it actually reads, so decode steps
+get slower as the cache grows.
+
 **Forks and joins.** `fork2` registers two consumers before sending to either.
 Each compute counts down the consumers of the tokens it reads, and a token read
 more times than registered is an error. Joins require equal
@@ -170,9 +186,11 @@ output, while the pinned implementation still does the computation.
 
 ## Limitations
 
-- The journal records host wall time. Simulation time is in `actsim.log`. A full
-  prefill is 12,480 ticks at actsim's default 10 per statement; that is not a
-  hardware time.
+- The journal records host wall time. Simulation time is in `actsim.log`. At
+  actsim's default 10 ticks per statement and 64 bits per tick on every link
+  and the KV port, a 5-token prefill takes about 779,000 ticks and the first
+  decode step about 277,000, growing by about 14,500 per step as the cache
+  grows. A tick is not a hardware time.
 - All artifacts are kept for the whole run, so tensors are never reclaimed.
   Retention is about 10 to 16 MiB per 5 to 8 token prefill. Consumer counts are
   tracked and checked at the end of the run.

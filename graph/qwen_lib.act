@@ -1,18 +1,13 @@
-// Qwen3 component processes.
-//
-// Every channel carries a 32-bit artifact token id; tensors stay in the
-// bridge. A compute process calls compute (which may not publish anything)
-// and then commit, and only sends the committed token downstream. Component
-// ids are LAYER * 16 + OP, as listed in config/stage_map.json.
-//
-// actsim keeps running after a failed assert, so the bridge also records every
-// failure and the sink's final check fails if any occurred.
+// qwen3 ACT processes, channels carry 32-bit artifact ids and tensors live in the bridge
+// component ids are LAYER * 16 + OP (config/stage_map.json), bridge tracks failures since actsim keeps running on assert
 
 namespace qwen {
   export function init() : int<32>;
   export function source_prompt(int<32> request_id) : int<32>;
   export function source_layer(int<32> layer) : int<32>;
   export function fork(int<32> token_id; int<32> nconsumers) : int<32>;
+  export function transfer(int<32> token_id) : int<32>;
+  export function kv_read(int<32> token_id) : int<32>;
   export function compute1(int<32> cid; int<32> a) : int<32>;
   export function compute2(int<32> cid; int<32> a; int<32> b) : int<32>;
   export function commit(int<32> cid; int<32> handle) : int<32>;
@@ -22,8 +17,7 @@ namespace qwen {
   export function finish_generate(int<32> selected_token) : int<32>;
 }
 
-// Finite input memory: one slot of token references. A sender blocks until
-// the slot is free. Dequeue frees the slot; the tensor stays in the store.
+// one-slot token buffer, sender blocks until free (tensor stays in the store)
 defproc input_memory(chan?(int<32>) I; chan!(int<32>) O)
 {
   int<32> t;
@@ -32,7 +26,21 @@ defproc input_memory(chan?(int<32>) I; chan!(int<32>) O)
   }
 }
 
-// Explicit fan-out. Both consumers are registered before either receives the token.
+// link delay buffer using config/timing.json, returns countdown + 1 so 0 means error
+defproc transfer_buffer(chan?(int<32>) I; chan!(int<32>) O)
+{
+  int<32> t, n;
+  chp {
+    *[ I?t;
+       n := qwen::transfer(t);
+       assert(n != 0, "transfer failed for token ", t);
+       *[ n > 1 -> n := n - 1 ];
+       O!t
+    ]
+  }
+}
+
+// fan-out that registers both consumers before sending
 defproc fork2(chan?(int<32>) I; chan!(int<32>) A, B)
 {
   int<32> t, ok;
@@ -60,8 +68,26 @@ defproc stage1(chan?(int<32>) I; chan!(int<32>) O)
   }
 }
 
-// Two-operand join. It fires only after both operands have arrived; the bridge
-// rejects the pair unless both carry the same run, request, invocation, and positions.
+// charges KV cache read delay on the KV port before running attention
+template<pint CID>
+defproc attention_stage(chan?(int<32>) I; chan!(int<32>) O)
+{
+  int<32> t, n, h, o;
+  chp {
+    *[ I?t;
+       n := qwen::kv_read(t);
+       assert(n != 0, "KV read failed in component ", CID);
+       *[ n > 1 -> n := n - 1 ];
+       h := qwen::compute1(CID, t);
+       assert(h != 0, "compute failed in component ", CID);
+       o := qwen::commit(CID, h);
+       assert(o != 0, "commit failed in component ", CID);
+       O!o
+    ]
+  }
+}
+
+// two-input join, waits for both operands and checks matching identity in the bridge
 template<pint CID>
 defproc stage2(chan?(int<32>) L, R; chan!(int<32>) O)
 {
@@ -80,9 +106,23 @@ defproc stage2(chan?(int<32>) L, R; chan!(int<32>) O)
 template<pint CID>
 defproc mem_stage1(chan?(int<32>) I; chan!(int<32>) O)
 {
+  transfer_buffer x;
   input_memory m;
   stage1<CID> s;
-  m.I = I;
+  x.I = I;
+  x.O = m.I;
+  m.O = s.I;
+  s.O = O;
+}
+
+template<pint CID>
+defproc mem_attention(chan?(int<32>) I; chan!(int<32>) O)
+{
+  transfer_buffer x;
+  input_memory m;
+  attention_stage<CID> s;
+  x.I = I;
+  x.O = m.I;
   m.O = s.I;
   s.O = O;
 }
@@ -90,17 +130,21 @@ defproc mem_stage1(chan?(int<32>) I; chan!(int<32>) O)
 template<pint CID>
 defproc mem_stage2(chan?(int<32>) L, R; chan!(int<32>) O)
 {
+  transfer_buffer xl;
+  transfer_buffer xr;
   input_memory ml;
   input_memory mr;
   stage2<CID> s;
-  ml.I = L;
-  mr.I = R;
+  xl.I = L;
+  xr.I = R;
+  xl.O = ml.I;
+  xr.O = mr.I;
   ml.O = s.L;
   mr.O = s.R;
   s.O = O;
 }
 
-// One transformer block, decomposed into the ten core operations.
+// one transformer block split into 10 core ops
 template<pint LAYER>
 defproc block(chan?(int<32>) I; chan!(int<32>) O)
 {
@@ -109,7 +153,7 @@ defproc block(chan?(int<32>) I; chan!(int<32>) O)
   mem_stage1<LAYER*16+1> qkv_projection;
   mem_stage1<LAYER*16+2> qk_norm_rope;
   mem_stage1<LAYER*16+3> cache_update;
-  mem_stage1<LAYER*16+4> attention;
+  mem_attention<LAYER*16+4> attention;
   mem_stage1<LAYER*16+5> attention_output_projection;
   mem_stage2<LAYER*16+6> attention_residual_add;
   fork2 f_mid;
@@ -159,12 +203,7 @@ defproc layer_sink(chan?(int<32>) I)
   }
 }
 
-// Generation feedback controller for one request.
-// It issues the prompt as the prefill invocation, then receives each selected
-// token. Each one is either sent back as the next single-position decode
-// invocation or, at EOS or the step limit, ends the request. The next decode
-// cannot start before the previous selection arrives, because each token
-// depends on the previous token's logits.
+// runs prefill then loops single-token decode until EOS or step limit
 defproc generation_controller(chan!(int<32>) O; chan?(int<32>) I)
 {
   int<32> ok, t, s, c;

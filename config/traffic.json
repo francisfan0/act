@@ -1,0 +1,7 @@
+{
+  "activation_encoding": "bf16",
+  "activation_bits": 16,
+  "token_id_encoding": "int64",
+  "token_id_bits": 64,
+  "note": "Modeled traffic uses the Qwen3-0.6B checkpoint encoding. The functional backend still computes in FP32; the journal field bytes is that storage size, and modeled_bits is the bf16 or int64 size. A forked activation counts once per compute consumer. input_memory does not copy the tensor, so it does not add a hop. The full KV snapshots retained on a cache_update artifact are not channel payload; attention reads K and V from KV state, and that read is reported separately. MLP intermediates stay inside the mlp process. The LM head commits only the last-position logits, while the final norm still sends the full sequence."
+}

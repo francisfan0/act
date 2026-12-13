@@ -1,6 +1,5 @@
 #!/bin/sh
-# Install ACT, the standard library, annotate, and actsim into $ACT_HOME.
-# Sources are cloned into $ACT_HOME/src. Re-running rebuilds from those clones.
+# clone/rebuild act, stdlib, annotate, and actsim into $ACT_HOME
 set -eu
 
 ACT_HOME="${ACT_HOME:-$HOME/async}"

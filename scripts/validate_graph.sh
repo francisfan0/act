@@ -1,9 +1,6 @@
 #!/bin/sh
-# Run the decomposed ACT graph on real tensors.
-#   scripts/validate_graph.sh layer <L> [case]            one block, fed the reference input of layer L
-#   scripts/validate_graph.sh model [case] [steps]        prefill plus cached decode, checked against the reference
-#   scripts/validate_graph.sh generate "<prompt>" [steps] any prompt, no reference (output not validated)
-# Writes runs/<run_id>/{report.json,journal.jsonl,artifacts.jsonl,actsim.log,graph.act}.
+# run the ACT graph on real tensors (layer <L> [case] | model [case] [steps] | generate "<prompt>" [steps])
+# outputs go to runs/<run_id>/
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"

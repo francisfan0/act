@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the actsim external bridge as a shared library.
+# build the actsim C++ bridge shared library
 set -eu
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
@@ -26,8 +26,7 @@ clang++ -std=c++17 -fPIC -dynamiclib \
   "$ROOT/runtime/bridge/bridge.cc" \
   $("$PY_CONFIG" --ldflags --embed)
 
-# actsim dlopens this library. Absolute dependencies keep dyld from needing
-# the bridge's build directory on its search path.
+# rewrite @rpath so actsim can dlopen the dylib from anywhere
 if otool -L "$OUT" | awk 'NR>1 {print $1}' | grep -q '@rpath/'; then
   python_lib="$(otool -L "$OUT" | awk '/libpython/ {print $1; exit}')"
   resolved="$("$PY_CONFIG" --prefix)/lib/libpython3.12.dylib"

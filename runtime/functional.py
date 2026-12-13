@@ -1,16 +1,5 @@
-"""Functional backend: real tensor computation behind ACT token ids.
-
-Protocol for every compute process (brief section 6):
-  1. the ACT process receives input token ids from its input memories
-  2. compute() resolves them, checks identity and shape, computes into a
-     private pending result, and returns a pending handle
-  3. commit() publishes the pending result as an immutable artifact with
-     lineage and returns its token id
-  4. the ACT process sends that token id downstream
-
-Mutable KV state is separate from the artifact table. It changes only at the
-cache_update commit, which appends each position exactly once.
-"""
+# functional backend behind ACT token ids: compute into pending storage, then commit to publish
+# kv cache state lives separately and only mutates on cache_update commits
 
 from __future__ import annotations
 
@@ -24,8 +13,12 @@ from pathlib import Path
 import torch
 
 from runtime.model import ROOT, load_json, load_model
+from runtime.traffic import TrafficError, account, check_kv_cache, evaluate as evaluate_traffic
+from runtime.traffic import kv_read_bits, load_link, transfer_time
 
 STAGES = load_json("stage_map.json")
+LINK = load_link()
+KV_PORT = load_link("kv_read")
 OPS = STAGES["ops"]
 TOP_BASE = STAGES["top_level_layer_base"]
 TOP_OPS = STAGES["top_level_ops"]
@@ -64,6 +57,9 @@ class Artifact:
     tensors: dict[str, int]
     meta: dict
     consumers_remaining: int = 1
+    deliveries: int = 1
+    modeled_bits: int = 0
+    transfers: int = 0
 
     def record(self, store: "Runtime") -> dict:
         return {
@@ -76,6 +72,9 @@ class Artifact:
             "payload_kind": self.payload_kind,
             "tensor_handles": self.tensors,
             "tensor_meta": {k: store.tensor_meta(h) for k, h in self.tensors.items()},
+            "deliveries": self.deliveries,
+            "modeled_bits": self.modeled_bits,
+            "transfers": self.transfers,
             **self.meta,
         }
 
@@ -130,11 +129,12 @@ class Runtime:
     tensors: list[torch.Tensor | None] = field(default_factory=lambda: [None])
     pending: list[Pending | None] = field(default_factory=lambda: [None])
     kv: dict[tuple, KVState] = field(default_factory=dict)
+    kv_charges: dict[int, int] = field(default_factory=dict)
     journal: list[dict] = field(default_factory=list)
     failures: list[str] = field(default_factory=list)
     seq: int = 0
 
-    # -- journal and failure -------------------------------------------------
+    # journal and failures
 
     def log(self, event: str, **fields) -> None:
         self.seq += 1
@@ -146,7 +146,7 @@ class Runtime:
         print(f"qwen bridge: FAILURE: {message}", file=sys.stderr, flush=True)
         return INVALID
 
-    # -- tables ----------------------------------------------------------------
+    # artifact and tensor tables
 
     def put_tensor(self, t: torch.Tensor) -> int:
         self.tensors.append(t)
@@ -174,11 +174,27 @@ class Runtime:
         token_id = len(self.artifacts)
         if token_id > MAX_TOKEN:
             raise BridgeError(f"token id {token_id} overflows {STAGES['token_id_width']} bits")
+        try:
+            accounted = account(port, tensors, identity.sequence_length)
+        except TrafficError as exc:
+            raise BridgeError(f"{producer}: {exc}") from exc
+        meta = dict(meta or {})
+        meta["modeled_batch"] = accounted["batch"]
+        meta["modeled_payload"] = accounted["payload"]
+        meta["modeled_tensors"] = accounted["tensors"]
+        if accounted["omitted"]:
+            meta["modeled_omitted"] = accounted["omitted"]
         handles = {k: self.put_tensor(t) for k, t in tensors.items()}
-        art = Artifact(token_id, identity, producer, cid, port, parents, kind, handles, meta or {})
+        art = Artifact(token_id, identity, producer, cid, port, parents, kind, handles, meta,
+                       modeled_bits=accounted["bits"])
         self.artifacts.append(art)
+        stored = sum(self.tensor_meta(h)["bytes"] for h in handles.values())
+        fields = dict(bytes=stored, modeled_bits=accounted["bits"])
+        if "kv_read_bits" in meta:
+            fields["kv_read_bits"] = meta["kv_read_bits"]
+            fields["cache_length"] = meta["cache_length"]
         self.log("commit", token_id=token_id, producer=producer, port=port, parents=list(parents),
-                 identity=identity.__dict__, bytes=sum(self.tensor_meta(h)["bytes"] for h in handles.values()))
+                 identity=identity.__dict__, **fields)
         return token_id
 
     def consume(self, token_id: int, consumer: str) -> Artifact:
@@ -190,7 +206,7 @@ class Runtime:
         self.log("receive", token_id=token_id, consumer=consumer, remaining=a.consumers_remaining)
         return a
 
-    # -- sources ------------------------------------------------------------
+    # sources and controller helpers
 
     def ensure_model(self) -> None:
         if self.model is None:
@@ -224,8 +240,8 @@ class Runtime:
         ident = self.prefill_identity(request_id)
         return self.publish(ident, "source", -1, "input_ids", (), "input_ids", {"input_ids": self.prompt_ids()})
 
+    # returns 1 to keep decoding, 2 to stop
     def continue_after(self, token_id: int) -> int:
-        """Controller decision after a selected token: 1 continue, 2 end the request."""
         a = self.artifact(token_id)
         if a.payload_kind != "next_token":
             raise BridgeError(f"controller expected a selected token, got {a.payload_kind} from {a.producer}")
@@ -240,8 +256,8 @@ class Runtime:
                  decision="end" if reason else "continue", reason=reason)
         return 2 if reason else 1
 
+    # next decode step using the selected token at seq_len=1
     def decode_input(self, token_id: int) -> int:
-        """Next decode invocation: the selected token at the next position, sequence length 1."""
         a = self.consume(token_id, "controller")
         ident = a.identity
         nxt = Identity(ident.run_id, ident.request_id, ident.invocation_id + 1, "decode",
@@ -249,8 +265,8 @@ class Runtime:
         tok = self._t(a, "token_id").reshape(1, 1).clone()
         return self.publish(nxt, "controller", -1, "input_ids", (token_id,), "input_ids", {"input_ids": tok})
 
+    # feed one layer's reference input for single-layer validation
     def source_layer_input(self, layer: int) -> int:
-        """Reference input hidden state of one layer, for one-layer validation."""
         ident = self.prefill_identity(1)
         t = self.reference["tensors"][f"layers.{layer}.input"].clone()
         return self.publish(ident, f"reference.layer.{layer:02d}.input", -1, "hidden", (), "hidden", {"hidden": t})
@@ -263,10 +279,66 @@ class Runtime:
             raise BridgeError(f"fork of token {token_id}: expected one unclaimed consumer, "
                               f"found {a.consumers_remaining}")
         a.consumers_remaining = n
-        self.log("fork", token_id=token_id, consumers=n)
+        a.deliveries = n
+        self.log("fork", token_id=token_id, consumers=n, modeled_bits=a.modeled_bits,
+                 delivered_bits=a.modeled_bits * n)
         return 1
 
-    # -- compute and commit ------------------------------------------------------
+    # charge one link delivery, returns countdown steps + 1
+    def transfer(self, token_id: int) -> int:
+        a = self.artifact(token_id)
+        if a.transfers >= a.deliveries:
+            raise BridgeError(f"transfer of token {token_id} from {a.producer}: already sent to all "
+                              f"{a.deliveries} registered consumers")
+        a.transfers += 1
+        steps, ticks = transfer_time(a.modeled_bits, LINK)
+        self.log("transfer", token_id=token_id, producer=a.producer, modeled_bits=a.modeled_bits,
+                 steps=steps, ticks=ticks)
+        return steps + 1
+
+    # charge attention's KV read for a cache_update token, returns countdown steps + 1
+    def kv_read(self, token_id: int) -> int:
+        a = self.artifact(token_id)
+        if a.output_port != "cache_update":
+            raise BridgeError(f"KV read needs a cache_update token, got {a.output_port} from {a.producer}")
+        if token_id in self.kv_charges:
+            raise BridgeError(f"KV read for token {token_id} from {a.producer} charged twice")
+        cache = a.identity.position_start + a.identity.sequence_length
+        bits = kv_read_bits(a.meta["modeled_batch"], cache)
+        steps, ticks = transfer_time(bits, KV_PORT)
+        self.kv_charges[token_id] = bits
+        self.log("kv_read", token_id=token_id, producer=a.producer, cache_length=cache, kv_read_bits=bits,
+                 steps=steps, ticks=ticks)
+        return steps + 1
+
+    def transfer_summary(self) -> dict:
+        invocations: dict[int, dict] = {}
+        problems = []
+        for a in self.artifacts[1:]:
+            if a is None:
+                continue
+            if a.transfers != a.deliveries:
+                problems.append(f"token {a.token_id} from {a.producer}: {a.transfers} transfers, "
+                                f"{a.deliveries} deliveries")
+            _steps, ticks = transfer_time(a.modeled_bits, LINK)
+            inv = invocations.setdefault(a.identity.invocation_id, {
+                "invocation_id": a.identity.invocation_id, "transfers": 0, "bits": 0, "link_ticks": 0,
+                "kv_reads": 0, "kv_read_bits": 0, "kv_read_ticks": 0})
+            inv["transfers"] += a.transfers
+            inv["bits"] += a.modeled_bits * a.transfers
+            inv["link_ticks"] += ticks * a.transfers
+            if a.token_id in self.kv_charges:
+                bits = self.kv_charges[a.token_id]
+                inv["kv_reads"] += 1
+                inv["kv_read_bits"] += bits
+                inv["kv_read_ticks"] += transfer_time(bits, KV_PORT)[1]
+        rows = [invocations[k] for k in sorted(invocations)]
+        total = {key: sum(r[key] for r in rows)
+                 for key in ("transfers", "bits", "link_ticks", "kv_reads", "kv_read_bits", "kv_read_ticks")}
+        return {"link": LINK.__dict__, "kv_port": KV_PORT.__dict__, "invocations": rows, **total,
+                "problems": problems}
+
+    # compute and commit
 
     def compute(self, cid: int, inputs: tuple[int, ...]) -> int:
         self.ensure_model()
@@ -302,7 +374,7 @@ class Runtime:
         self.pending[handle] = None
         return token
 
-    # -- components --------------------------------------------------------------
+    # layer ops
 
     def _layer(self, layer: int):
         return self.model.model.layers[layer]
@@ -333,7 +405,7 @@ class Runtime:
             if op == "final_norm":
                 return "hidden", {"hidden": m.model.norm(self._hidden(a))}, {}
             if op == "lm_head":
-                # Only the last position is needed to choose the next token.
+                # only need the last position to pick the next token
                 return "logits", {"logits": m.lm_head(self._hidden(a)[:, -1:, :])[:, 0, :]}, {}
             if op == "select":
                 logits = self._t(a, "logits")
@@ -361,7 +433,7 @@ class Runtime:
             q, k = apply_rotary_pos_emb(q, k, cos, sin)
             return "qkv_heads", {"q": q, "k": k, "v": v}, {}
         if op == "cache_update":
-            # Private copy until commit; the KV state is untouched here.
+            # hold new K/V until commit so KV state stays untouched here
             return "q_and_cache", {"q": self._t(a, "q"), "k_new": self._t(a, "k"), "v_new": self._t(a, "v")}, {}
         if op == "attention":
             key = (a.identity.run_id, a.identity.request_id, layer)
@@ -380,7 +452,17 @@ class Runtime:
             qpos = torch.arange(a.identity.position_start, end).unsqueeze(1)
             mask.masked_fill_(torch.arange(t).unsqueeze(0) > qpos, torch.finfo(q.dtype).min)
             out, _ = eager_attention_forward(attn, q, state.k, state.v, mask, scaling=attn.scaling)
-            return "attn_heads", {"hidden_heads": out.reshape(1, s, -1).contiguous()}, {"cache_version": state.version}
+            try:
+                kv_bits = check_kv_cache(q.shape[0], t, state.k.numel(), state.v.numel())
+            except TrafficError as exc:
+                raise BridgeError(f"layer {layer} attention: {exc}") from exc
+            charged = self.kv_charges.get(a.token_id)
+            if charged != kv_bits:
+                raise BridgeError(f"layer {layer} attention: KV read charged {charged} bits before compute, "
+                                  f"reads {kv_bits}")
+            hidden_heads = out.reshape(1, s, -1).contiguous()
+            return "attn_heads", {"hidden_heads": hidden_heads}, {
+                "cache_version": state.version, "cache_length": t, "kv_read_bits": kv_bits}
         if op == "attention_output_projection":
             return "hidden", {"hidden": attn.o_proj(self._t(a, "hidden_heads"))}, {}
         if op in ("attention_residual_add", "mlp_residual_add"):
@@ -403,20 +485,16 @@ class Runtime:
         state.v = v_new if state.v is None else torch.cat([state.v, v_new], dim=2)
         state.valid_length += ident.sequence_length
         state.version += 1
-        # torch.cat made new tensors, so this version's snapshot stays immutable.
+        # torch.cat allocates new tensors so earlier snapshots stay immutable
         p.tensors["cache_k"], p.tensors["cache_v"] = state.k, state.v
         self.log("cache_append", layer=layer, request_id=ident.request_id, positions=[ident.position_start,
                  ident.position_start + ident.sequence_length], valid_length=state.valid_length, version=state.version)
         return {"cache_version": state.version, "cache_valid_length": state.valid_length}
 
-    # -- validation ---------------------------------------------------------------
+    # reference validation
 
+    # compare committed artifacts to reference (decode step k uses prefix "decode<k>.")
     def compare(self) -> dict:
-        """Compare every committed artifact that has a reference counterpart.
-
-        Prefill (invocation 0) uses unprefixed reference keys; decode invocation
-        k uses keys prefixed "decode<k>.". A custom prompt has no reference.
-        """
         if self.prompt is not None:
             return {"rows": []}
         self.ensure_reference()
@@ -454,7 +532,7 @@ class Runtime:
                 yield "hidden", "final_norm", self._t(a, "hidden")
             elif op == "lm_head":
                 yield "logits", "logits_last", self._t(a, "logits")
-                # Decode only: the reference recomputed the whole prefix without a cache.
+                # decode only, compared against uncached full-prefix recompute
                 yield "logits_vs_full_prefix", "logits_full_prefix", self._t(a, "logits")
             return
         p = f"layers.{layer}."
@@ -469,7 +547,7 @@ class Runtime:
         elif op == "qk_norm_rope":
             yield "q", p + "q_rope", self._t(a, "q")
             if a.identity.phase == "prefill":
-                # During decode the reference only exposes the whole cache, which cache_update covers.
+                # decode reference only has the full cache, covered by cache_update
                 yield "k", p + "k_cache", self._t(a, "k")
                 yield "v", p + "v_cache", self._t(a, "v")
         elif op == "cache_update":
@@ -506,18 +584,59 @@ class Runtime:
         else:
             print("qwen bridge: nothing compared", file=sys.stderr, flush=True)
 
+    def traffic_summary(self, topology: str, layer: int | None = None) -> dict:
+        if topology == "layer" and layer is None:
+            layers = set()
+            for art in self.artifacts[1:]:
+                if art is None or art.component_id < 0:
+                    continue
+                found, _op = component_name(art.component_id)
+                if found is not None:
+                    layers.add(found)
+            if len(layers) != 1:
+                return {"topology": topology, "layer": None, "invocations": [], "channel_bits": 0,
+                        "kv_read_bits": 0, "total_bits": 0,
+                        "problems": [f"expected one layer, found {sorted(layers)}"]}
+            layer = next(iter(layers))
+        records = []
+        for art in self.artifacts[1:]:
+            if art is None:
+                continue
+            records.append({
+                "producer": art.producer,
+                "invocation_id": art.identity.invocation_id,
+                "phase": art.identity.phase,
+                "position_start": art.identity.position_start,
+                "sequence_length": art.identity.sequence_length,
+                "batch": art.meta.get("modeled_batch"),
+                "modeled_bits": art.modeled_bits,
+                "deliveries": art.deliveries,
+                "kv_read_bits": art.meta.get("kv_read_bits"),
+            })
+        return evaluate_traffic(records, topology, layer)
+
     def finish_layer(self, token_id: int) -> int:
+        traffic = self.traffic_summary("layer")
+        transfer = self.transfer_summary()
         report, ok = self._common_report(token_id, "layer")
-        ok = ok and bool(report["rows"])
+        report["traffic"] = traffic
+        report["transfer"] = transfer
+        ok = ok and not traffic["problems"] and not transfer["problems"] and bool(report["rows"])
         report["ok"] = ok
         self.write(report)
         self._print_worst(report["rows"])
         return 1 if ok else 2
 
+    # called by controller with the final selected token
     def finish_generate(self, token_id: int) -> int:
-        """End of request: the controller hands over the last selected token."""
+        traffic = self.traffic_summary("model")
+        transfer = self.transfer_summary()
         final = self.artifact(token_id)
         report, ok = self._common_report(token_id, "generate")
+        report["traffic"] = traffic
+        report["transfer"] = transfer
+        if traffic["problems"] or transfer["problems"]:
+            ok = False
         selects = sorted((a for a in self.artifacts[1:] if a is not None and a.payload_kind == "next_token"),
                          key=lambda a: a.identity.invocation_id)
         ids = [int(self._t(a, "token_id").item()) for a in selects]
@@ -529,7 +648,7 @@ class Runtime:
                                 "sequence_length": a.identity.sequence_length,
                                 "selected_id": i} for a, i in zip(selects, ids)]}
 
-        # Every layer's cache holds each position exactly once: prompt plus one per decode invocation.
+        # each layer should have every position appended once
         expect_len = final.identity.position_start + final.identity.sequence_length
         expect_version = final.identity.invocation_id + 1
         bad_cache = {k: v for k, v in report["cache"].items()
@@ -569,14 +688,8 @@ class Runtime:
             json.dump(report, f, indent=2)
 
 
-# (atol, rtol), applied per element: |act - ref| <= atol + rtol * |ref|.
-# A per-tensor bound scaled by max |ref| is not used: Qwen3 hidden states have
-# outlier channels near 6.5e3 while the median is ~0.1-2, so it would hide
-# errors in ordinary channels.
-# Stages run the same FP32 CPU kernels on the same inputs as the reference, so
-# the expected difference is zero or a few ulps. Logits get 1e-4: the LM head
-# here multiplies only the last position (a different GEMM shape), and the
-# reference's own cached and full-prefix logits differ by up to ~5e-5.
+# elementwise |act - ref| <= atol + rtol * |ref| (max-scaled bounds hide errors next to ~6.5e3 outliers)
+# logits get 1e-4 since lm_head only runs the last position and cached vs full-prefix drifts up to ~5e-5
 TOLERANCE = {"stage": (1e-5, 1e-5), "logits": (1e-4, 1e-4)}
 
 RUNTIME: Runtime | None = None
@@ -601,15 +714,15 @@ def runtime() -> Runtime:
     return RUNTIME
 
 
+# bridge entry points log errors and return 0
 def guarded(fn):
-    """Exported entry points return 0 on any error, after recording it with context."""
     def wrapper(*args):
         rt = runtime()
         try:
             return fn(rt, *[int(x) for x in args])
         except BridgeError as exc:
             return rt.fail(f"{fn.__name__}{tuple(int(x) for x in args)}: {exc}")
-        except Exception as exc:  # noqa: BLE001 - every failure must reach the report
+        except Exception as exc:  # noqa: BLE001 (every failure must reach the report)
             return rt.fail(f"{fn.__name__}{tuple(int(x) for x in args)}: {type(exc).__name__}: {exc}")
     wrapper.__name__ = fn.__name__
     return wrapper
@@ -635,6 +748,16 @@ def source_layer(rt: Runtime, layer: int) -> int:
 @guarded
 def fork(rt: Runtime, token_id: int, n: int) -> int:
     return rt.fork(token_id, n)
+
+
+@guarded
+def transfer(rt: Runtime, token_id: int) -> int:
+    return rt.transfer(token_id)
+
+
+@guarded
+def kv_read(rt: Runtime, token_id: int) -> int:
+    return rt.kv_read(token_id)
 
 
 @guarded

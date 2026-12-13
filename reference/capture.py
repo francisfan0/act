@@ -1,11 +1,4 @@
-"""Pinned reference run: capture every per-layer intermediate of an unmodified Qwen3 forward.
-
-Writes runs/reference/<case>/capture.pt and manifest.json. The ACT functional
-backend compares its committed artifacts against capture.pt.
-
-Usage:
-    .venv/bin/python reference/capture.py [case ...]
-"""
+# capture per-layer intermediates from unmodified Qwen3 into runs/reference/<case>/
 
 from __future__ import annotations
 
@@ -33,15 +26,8 @@ def _cpu(t: torch.Tensor) -> torch.Tensor:
     return t.detach().to("cpu", torch.float32).clone()
 
 
+# wraps eager_attention_forward and hooks each module to log intermediates
 class Recorder:
-    """Forward hooks plus a wrapper around the module-level eager attention function.
-
-    Qwen3Attention looks up `eager_attention_forward` in its module globals at
-    call time, so wrapping that global records post-RoPE Q, the cache K/V the
-    attention actually read, and the pre-o_proj output, while the computation
-    itself is still the pinned eager implementation.
-    """
-
     def __init__(self, model, tensors: dict[str, torch.Tensor], prefix: str = ""):
         self.model = model
         self.tensors = tensors
@@ -56,7 +42,7 @@ class Recorder:
         self.tensors[key] = _cpu(t)
 
     def _out(self, module, key: str):
-        # A forward hook that returns a value replaces the module output, so this returns None.
+        # returning None keeps the hook from replacing the module output
         def hook(mod, args, out):
             self._put(key, out[0] if isinstance(out, tuple) else out)
 
@@ -127,8 +113,7 @@ def capture_case(model, tokenizer, case: dict) -> dict:
         logits = _cpu(prefill.logits)
         tensors["logits_last"] = logits[:, -1, :]
 
-        # Cached greedy decode, each step checked against a full-prefix recomputation.
-        # Decode invocation k (1-based) is recorded under the prefix "decode<k>.".
+        # cached greedy decode (prefixed decode<k>.), checked against full-prefix recompute
         cache = prefill.past_key_values
         seq = ids.clone()
         next_tok = int(logits[0, -1].argmax())

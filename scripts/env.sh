@@ -1,5 +1,5 @@
 #!/bin/sh
-# Shared environment for actsim runs. Source this; do not execute it.
+# shared env for actsim runs (source this, don't execute it)
 if [ -n "${ROOT:-}" ]; then
   : "${ROOT}"
 else

@@ -1,8 +1,5 @@
-// Thin actsim ABI in front of the embedded Python store.
-//
-// Every exported function is expr_res fn(int nargs, expr_res *args). The
-// simulator rejects structure and array arguments, so each argument is one
-// integer and the result is one integer. 0 is not a valid token id.
+// thin actsim C ABI over the embedded python runtime
+// actsim only passes scalar ints, so args and return values are token ids (0 = error)
 
 #include <Python.h>
 
@@ -164,7 +161,7 @@ expr_res call_checked(const char *name, int expect, int argc, expr_res *args) {
 
 }  // namespace
 
-// Component ids are layer * 16 + op (config/stage_map.json).
+// component ids are layer * 16 + op (see config/stage_map.json)
 
 extern "C" expr_res qwen_f_init(int argc, expr_res *args) {
   return call_checked("f_init", 0, argc, args);
@@ -180,6 +177,14 @@ extern "C" expr_res qwen_f_source_layer(int argc, expr_res *args) {
 
 extern "C" expr_res qwen_f_fork(int argc, expr_res *args) {
   return call_checked("f_fork", 2, argc, args);
+}
+
+extern "C" expr_res qwen_f_transfer(int argc, expr_res *args) {
+  return call_checked("f_transfer", 1, argc, args);
+}
+
+extern "C" expr_res qwen_f_kv_read(int argc, expr_res *args) {
+  return call_checked("f_kv_read", 1, argc, args);
 }
 
 extern "C" expr_res qwen_f_compute1(int argc, expr_res *args) {

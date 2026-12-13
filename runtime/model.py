@@ -1,4 +1,4 @@
-"""Load the pinned Qwen3-0.6B checkpoint for the functional backend and the reference runner."""
+# loads the pinned Qwen3-0.6B checkpoint for both the bridge and reference capture
 
 from __future__ import annotations
 
@@ -19,11 +19,8 @@ def model_config() -> dict:
     return load_json("model.json")
 
 
+# fp32 eval mode with eager attention, local hf cache only
 def load_model():
-    """Return (model, tokenizer) in FP32 eval mode with eager attention.
-
-    Loads only from the local Hugging Face cache, at the pinned revision.
-    """
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -87,9 +84,7 @@ def check_shapes(model, cfg: dict) -> None:
     for name, (got, want) in shapes.items():
         if tuple(got) != want:
             raise ValueError(f"{name} weight shape {tuple(got)}, expected {want}")
-    # The checkpoint stores lm_head.weight and embed_tokens.weight separately,
-    # so transformers 5.0 loads two tensors instead of sharing one. Tied here
-    # means equal values.
+    # transformers 5.0 loads lm_head and embed_tokens separately, so check value equality
     import torch
 
     if not torch.equal(model.lm_head.weight, model.model.embed_tokens.weight):

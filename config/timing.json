@@ -1,4 +1,12 @@
 {
   "act_statement_delay": 10,
-  "note": "The default ACT statement delay is a simulation tick used to inspect ordering. It is not a measured hardware time. Host wall time and simulation time are recorded as separate journal fields."
+  "transfer": {
+    "bits_per_tick": 64,
+    "latency_ticks": 0
+  },
+  "kv_read": {
+    "bits_per_tick": 64,
+    "latency_ticks": 0
+  },
+  "note": "The default ACT statement delay is a simulation tick used to inspect ordering. It is not a measured hardware time. Host wall time and simulation time are recorded as separate journal fields. transfer sets the link every transfer_buffer models: one delivery of a token takes latency_ticks + ceil(modeled_bits / bits_per_tick) ticks. kv_read sets the memory port attention reads K and V through before it computes, sized by the cache length after this invocation's append. Both round up to a whole countdown step of 2 * act_statement_delay ticks."
 }
