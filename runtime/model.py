@@ -47,7 +47,7 @@ def load_model():
 
 
 def check_shapes(model, cfg: dict) -> None:
-    c = model.config
+    model_cfg = model.config
     expected = {
         "num_hidden_layers": cfg["num_hidden_layers"],
         "hidden_size": cfg["hidden_size"],
@@ -59,27 +59,28 @@ def check_shapes(model, cfg: dict) -> None:
         "tie_word_embeddings": cfg["tie_word_embeddings"],
     }
     for key, want in expected.items():
-        got = getattr(c, key)
+        got = getattr(model_cfg, key)
         if got != want:
             raise ValueError(f"checkpoint config {key} is {got}, expected {want}")
-    if c._attn_implementation != cfg["attention"]:
-        raise ValueError(f"attention backend is {c._attn_implementation}, expected {cfg['attention']}")
+    if model_cfg._attn_implementation != cfg["attention"]:
+        raise ValueError(f"attention backend is {model_cfg._attn_implementation}, expected {cfg['attention']}")
 
-    h, d = cfg["hidden_size"], cfg["head_dim"]
-    nq, nkv, ff = cfg["num_attention_heads"], cfg["num_key_value_heads"], cfg["intermediate_size"]
+    hidden, head_dim = cfg["hidden_size"], cfg["head_dim"]
+    num_heads, num_kv_heads = cfg["num_attention_heads"], cfg["num_key_value_heads"]
+    intermediate = cfg["intermediate_size"]
     attn = model.model.layers[0].self_attn
     mlp = model.model.layers[0].mlp
     shapes = {
-        "q_proj": (attn.q_proj.weight.shape, (nq * d, h)),
-        "k_proj": (attn.k_proj.weight.shape, (nkv * d, h)),
-        "v_proj": (attn.v_proj.weight.shape, (nkv * d, h)),
-        "o_proj": (attn.o_proj.weight.shape, (h, nq * d)),
-        "q_norm": (attn.q_norm.weight.shape, (d,)),
-        "k_norm": (attn.k_norm.weight.shape, (d,)),
-        "gate_proj": (mlp.gate_proj.weight.shape, (ff, h)),
-        "up_proj": (mlp.up_proj.weight.shape, (ff, h)),
-        "down_proj": (mlp.down_proj.weight.shape, (h, ff)),
-        "embed_tokens": (model.model.embed_tokens.weight.shape, (cfg["vocab_size"], h)),
+        "q_proj": (attn.q_proj.weight.shape, (num_heads * head_dim, hidden)),
+        "k_proj": (attn.k_proj.weight.shape, (num_kv_heads * head_dim, hidden)),
+        "v_proj": (attn.v_proj.weight.shape, (num_kv_heads * head_dim, hidden)),
+        "o_proj": (attn.o_proj.weight.shape, (hidden, num_heads * head_dim)),
+        "q_norm": (attn.q_norm.weight.shape, (head_dim,)),
+        "k_norm": (attn.k_norm.weight.shape, (head_dim,)),
+        "gate_proj": (mlp.gate_proj.weight.shape, (intermediate, hidden)),
+        "up_proj": (mlp.up_proj.weight.shape, (intermediate, hidden)),
+        "down_proj": (mlp.down_proj.weight.shape, (hidden, intermediate)),
+        "embed_tokens": (model.model.embed_tokens.weight.shape, (cfg["vocab_size"], hidden)),
     }
     for name, (got, want) in shapes.items():
         if tuple(got) != want:

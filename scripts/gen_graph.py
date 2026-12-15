@@ -27,21 +27,21 @@ defproc top()
 def top_model() -> str:
     cfg = json.loads((ROOT / "config" / "model.json").read_text())
     stages = json.loads((ROOT / "config" / "stage_map.json").read_text())
-    n = cfg["num_hidden_layers"]
-    base = stages["top_level_layer_base"] * 16
+    num_layers = cfg["num_hidden_layers"]
+    top_base_cid = stages["top_level_layer_base"] * 16
     ops = stages["top_level_ops"]
     lines = ["defproc top()", "{", "  generation_controller ctl;",
-             f"  mem_stage1<{base + ops['embed']}> embed;"]
-    lines += [f"  block<{i}> b{i};" for i in range(n)]
-    lines += [f"  mem_stage1<{base + ops['final_norm']}> final_norm;",
-              f"  mem_stage1<{base + ops['lm_head']}> lm_head;",
-              f"  mem_stage1<{base + ops['select']}> select;",
+             f"  mem_stage1<{top_base_cid + ops['embed']}> embed;"]
+    lines += [f"  block<{i}> b{i};" for i in range(num_layers)]
+    lines += [f"  mem_stage1<{top_base_cid + ops['final_norm']}> final_norm;",
+              f"  mem_stage1<{top_base_cid + ops['lm_head']}> lm_head;",
+              f"  mem_stage1<{top_base_cid + ops['select']}> select;",
               "  transfer_buffer x_ctl;",
               "",
               "  ctl.O = embed.I;",
               "  embed.O = b0.I;"]
-    lines += [f"  b{i}.O = b{i + 1}.I;" for i in range(n - 1)]
-    lines += [f"  b{n - 1}.O = final_norm.I;",
+    lines += [f"  b{i}.O = b{i + 1}.I;" for i in range(num_layers - 1)]
+    lines += [f"  b{num_layers - 1}.O = final_norm.I;",
               "  final_norm.O = lm_head.I;",
               "  lm_head.O = select.I;",
               "  select.O = x_ctl.I;",

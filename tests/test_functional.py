@@ -30,15 +30,15 @@ def step(rt, op, *inputs, layer=LAYER):
 
 # drive one block in graph order and return its output token
 def run_layer(rt) -> int:
-    x = rt.source_layer_input(LAYER)
-    rt.fork(x, 2)
-    t = step(rt, "input_norm", x)
+    block_in = rt.source_layer_input(LAYER)
+    rt.fork(block_in, 2)
+    tok = step(rt, "input_norm", block_in)
     for op in ("qkv_projection", "qk_norm_rope", "cache_update", "attention", "attention_output_projection"):
-        t = step(rt, op, t)
-    r1 = step(rt, "attention_residual_add", t, x)
-    rt.fork(r1, 2)
-    m = step(rt, "mlp", step(rt, "post_attention_norm", r1))
-    return step(rt, "mlp_residual_add", m, r1)
+        tok = step(rt, op, tok)
+    attn_resid = step(rt, "attention_residual_add", tok, block_in)
+    rt.fork(attn_resid, 2)
+    mlp_out = step(rt, "mlp", step(rt, "post_attention_norm", attn_resid))
+    return step(rt, "mlp_residual_add", mlp_out, attn_resid)
 
 
 def fresh(model_from=None):
@@ -113,13 +113,13 @@ def main():
 
     # rejecting duplicate cache appends at commit
     rt = fresh(base)
-    x = rt.source_layer_input(LAYER)
-    rt.fork(x, 2)
-    heads = step(rt, "qk_norm_rope", step(rt, "qkv_projection", step(rt, "input_norm", x)))
+    block_in = rt.source_layer_input(LAYER)
+    rt.fork(block_in, 2)
+    heads = step(rt, "qk_norm_rope", step(rt, "qkv_projection", step(rt, "input_norm", block_in)))
     rt.artifact(heads).consumers_remaining = 2
     step(rt, "cache_update", heads)
-    h = rt.compute(cid("cache_update"), (heads,))
-    expect_error(lambda: rt.commit(cid("cache_update"), h), "duplicate or missing append")
+    handle = rt.compute(cid("cache_update"), (heads,))
+    expect_error(lambda: rt.commit(cid("cache_update"), handle), "duplicate or missing append")
     print("duplicate cache append rejected")
 
     # rejecting delivery past registered consumer count
@@ -128,39 +128,39 @@ def main():
 
     # rejecting joins across different invocations
     rt = fresh(base)
-    a = rt.source_layer_input(LAYER)
-    b = rt.source_layer_input(LAYER)
-    other = rt.artifact(b)
+    tok_a = rt.source_layer_input(LAYER)
+    tok_b = rt.source_layer_input(LAYER)
+    other = rt.artifact(tok_b)
     other.identity = F.Identity(other.identity.run_id, other.identity.request_id, 1, "decode",
                                 other.identity.position_start, other.identity.sequence_length)
-    expect_error(lambda: rt.compute(cid("attention_residual_add"), (a, b)), "join identity mismatch")
+    expect_error(lambda: rt.compute(cid("attention_residual_add"), (tok_a, tok_b)), "join identity mismatch")
     print("mismatched join rejected")
 
     # rejecting stale cache version in attention
     rt = fresh(base)
-    x = rt.source_layer_input(LAYER)
-    rt.fork(x, 2)
-    t = step(rt, "input_norm", x)
+    block_in = rt.source_layer_input(LAYER)
+    rt.fork(block_in, 2)
+    tok = step(rt, "input_norm", block_in)
     for op in ("qkv_projection", "qk_norm_rope", "cache_update"):
-        t = step(rt, op, t)
+        tok = step(rt, op, tok)
     rt.kv[("test", 1, LAYER)].version += 1
-    expect_error(lambda: rt.compute(cid("attention"), (t,)), "stale cache version")
+    expect_error(lambda: rt.compute(cid("attention"), (tok,)), "stale cache version")
     print("stale cache version rejected")
 
     # rejecting attention if KV read wasn't charged first
     rt = fresh(base)
-    x = rt.source_layer_input(LAYER)
-    rt.fork(x, 2)
-    t = step(rt, "input_norm", x)
+    block_in = rt.source_layer_input(LAYER)
+    rt.fork(block_in, 2)
+    tok = step(rt, "input_norm", block_in)
     for op in ("qkv_projection", "qk_norm_rope", "cache_update"):
-        t = step(rt, op, t)
-    expect_error(lambda: rt.compute(cid("attention"), (t,)), "KV read charged None")
+        tok = step(rt, op, tok)
+    expect_error(lambda: rt.compute(cid("attention"), (tok,)), "KV read charged None")
     print("attention without a KV read rejected")
 
     # missing token ids and wrong-component commits
     expect_error(lambda: rt.artifact(9999), "missing token id 9999")
-    h = rt.compute(cid("input_norm"), (rt.source_layer_input(LAYER),))
-    expect_error(lambda: rt.commit(cid("mlp"), h), "belongs to component")
+    handle = rt.compute(cid("input_norm"), (rt.source_layer_input(LAYER),))
+    expect_error(lambda: rt.commit(cid("mlp"), handle), "belongs to component")
     print("missing token and wrong-component commit rejected")
 
     arch = load_arch()

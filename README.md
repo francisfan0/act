@@ -1,28 +1,22 @@
-# ACT model of Qwen3-0.6B
+# Modeling Transformer Pipeline Performance in ACT
 
-A functional transformer simulation in ACT. Each ACT process is one core
-operation. Channels carry 32-bit artifact token ids. actsim loads a C bridge
-that embeds CPython; the Python runtime computes with the pinned model's own
-modules and records what each token id points at.
+A tunable asynchronous dataflow model of **Qwen3-0.6B** (`Qwen3ForCausalLM`) in ACT, built to observe and tune inter-stage communication without rewriting the pipeline.
 
-The model is decoder-only (`Qwen3ForCausalLM`): an embedding, 28 identical
-decoder blocks with causal grouped-query self-attention, a final RMSNorm, and
-a tied LM head. There is no encoder and no cross-attention.
+We break down Qwen3-0.6B—a 28-layer dense decoder—into one ACT process per core operation. Because `actsim` external functions accept and return only single integers, channels carry 32-bit artifact IDs (`0` reserved as invalid) rather than raw tensors. A C++/CPython shared-library bridge (`build/libqwen_bridge.dylib`) connects the ACT graph to an external Python runtime that executes the checkpoint's native PyTorch modules, stores tensors behind each ID, and enforces dataflow, join, KV-cache, and traffic rules.
 
 ## Setup
 
-The bridge build expects macOS with Homebrew Python 3.12 (`python3.12-config`
-at `/opt/homebrew/opt/python@3.12/bin/python3.12-config`). The first check
-compiles `build/libqwen_bridge.dylib`.
+The C++/CPython bridge builds on macOS against Homebrew Python 3.12 (`/opt/homebrew/opt/python@3.12/bin/python3.12-config`). The first validation run compiles `build/libqwen_bridge.dylib` automatically.
+
+### 1. Install the ACT toolchain
 
 ```sh
 scripts/install_toolchain.sh
 ```
 
-This clones `act`, `stdlib`, `annotate`, and `actsim` into `$HOME/async/src`
-and installs them under `$HOME/async`. The revisions this tree was run with
-are in `config/toolchain.json`. Check those commits out and run the script
-again to build them.
+This clones `act`, `stdlib`, `annotate`, and `actsim` into `$HOME/async/src` and installs them under `$HOME/async`. To reproduce our exact environment, check out the commits pinned in `config/toolchain.json` and re-run the script.
+
+### 2. Create the Python environment and cache the checkpoint
 
 ```sh
 /opt/homebrew/opt/python@3.12/bin/python3.12 -m venv .venv
@@ -30,173 +24,132 @@ again to build them.
 .venv/bin/python -c "from huggingface_hub import snapshot_download; snapshot_download('Qwen/Qwen3-0.6B', revision='c1899de289a04d12100db370d81485cdf75e47ca')"
 ```
 
-Runs load that revision from the local Hugging Face cache only. They cast the
-bfloat16 checkpoint to FP32 on CPU and use eager attention. Prompts are raw
-text without the chat template, and selection is greedy.
+Runs load the Qwen3-0.6B revision in `config/model.json` strictly from the local Hugging Face cache, cast to FP32 on CPU with eager attention, use raw text prompts (no chat template), and select tokens greedily.
 
-## Layout
-
-```text
-graph/       ACT processes (qwen_lib.act) and the actsim extern config
-runtime/     C ABI (bridge/bridge.cc) and the functional backend
-reference/   pinned reference runner (capture.py)
-config/      checkpoint, prompts, stage ids, memory, timing, toolchain revisions
-scripts/     toolchain install, bridge build, graph generator, checks
-tests/       functional-backend fault injection
-runs/        generated captures, reports, traces (gitignored)
-```
-
-The checkpoint stores `lm_head.weight` and `model.embed_tokens.weight`
-separately. They are bitwise equal, but transformers 5.0 loads them as two
-tensors. `runtime/model.py` checks that they are equal, along with every layer
-weight shape (Q 2048, K/V 1024, head dim 128).
-
-## Checks
+## Running the Checks
 
 ```sh
-.venv/bin/python reference/capture.py    # reference tensors for every prompt case
+# capture reference intermediates via PyTorch forward hooks
+.venv/bin/python reference/capture.py
+
+# traffic formula and functional fault-injection tests (no actsim needed)
+.venv/bin/python tests/test_traffic.py
 .venv/bin/python tests/test_functional.py
-scripts/validate_graph.sh layer 3        # one decomposed block, reference input
-scripts/validate_graph.sh model counting # prefill + 4 cached decode steps, all checked
-scripts/validate_graph.sh generate "Your prompt" 24   # any prompt; output not validated
+
+# end-to-end actsim runs
+scripts/validate_graph.sh layer 3
+scripts/validate_graph.sh model counting
+scripts/validate_graph.sh generate "Your prompt" 24
+
+# standalone traffic queries (no checkpoint load)
+.venv/bin/python scripts/query_traffic.py --seq 1 --cache 8192
+.venv/bin/python scripts/query_traffic.py --prompt-len 5 --decode-steps 4
 ```
 
-`model` runs a reference case (`config/prompts.json`) and checks every stage of
-every invocation. `generate` tokenizes any prompt, with no reference, and stops
-after the given number of decode steps or at EOS. Its numerics are not
-validated, but it still enforces the same identity, join, and cache rules.
+- `layer <L>` validates a single decomposed decoder block against the reference input for layer `L`.
+- `model <case>` replays a named prompt from `config/prompts.json` (prefill plus 4 cached decode steps) and compares every stage of every layer against the reference.
+- `generate "<prompt>" <steps>` tokenizes an arbitrary prompt and stops at the step limit or EOS (`151645`, `151643`) without numerical comparison, while enforcing the same identity, join, cache, and traffic checks.
 
-`validate_graph.sh` writes `runs/<run_id>/` with the generated `graph.act`,
-`actsim.log`, `report.json` (every tensor comparison), `journal.jsonl` (receive,
-compute start and done, commit, fork, cache append, failures), and
-`artifacts.jsonl` (the immutable artifact records with lineage and tensor
-shapes).
+Each `validate_graph.sh` invocation writes its generated `graph.act`, `actsim.log`, `report.json`, `journal.jsonl`, and `artifacts.jsonl` to `runs/<run_id>/`.
 
-## Results on this machine
+## Repository Layout
 
-Both prompt cases run prefill plus 4 cached decode steps through the full ACT
-graph. Every stage of every layer in every invocation matches the reference,
-and the generated text is identical.
+```text
+graph/       CHP process library (qwen_lib.act), actsim extern config, run script
+runtime/     C++/CPython bridge (bridge/bridge.cc), functional backend, traffic formulas
+reference/   pinned reference runner (capture.py)
+config/      model, prompts, stage IDs, timing, traffic, memory, toolchain revisions
+scripts/     toolchain install, bridge build, graph generator, validation, traffic CLI
+tests/       functional fault-injection tests and traffic formula tests
+runs/        generated captures, reports, logs, and traces (gitignored)
+```
+
+## Architecture & Topology
+
+The pipeline is defined as a library of CHP processes in `graph/qwen_lib.act`. `scripts/gen_graph.py` emits a self-contained ACT file unrolling all 28 blocks explicitly (since ACT template parameters are fixed per instance), simulated under `actsim` with external-function bindings in `graph/qwen_extern.conf`.
+
+At the top level, a **generation controller**, an **embedding stage**, **28 decoder blocks**, a **final RMSNorm**, the **LM head**, and **greedy selection** make up one full pass. Selection feeds back into the controller through a transfer buffer: the controller issues the prompt as invocation `0` (prefill, positions `0..S-1`), then either stops on EOS / step limit or emits the next decode invocation (`S = 1`). Because the controller waits for each selected token before restarting the loop, tokens from a single request do not overlap in the graph.
+
+Each decoder block consists of ten processes (component IDs are `layer * 16 + op` per `config/stage_map.json`; top-level stages use layer `28`):
+
+| Op | Process | Inputs | Output |
+| --- | --- | --- | --- |
+| 0 | `input_norm` | hidden state | RMS-normalized activation |
+| 1 | `qkv_projection` | normalized activation | new Q, K, and V |
+| 2 | `qk_norm_rope` | Q, K, V and positions | normalized, rotated Q and K; V unchanged |
+| 3 | `cache_update` | new K, V | Q descriptor; K and V appended to KV cache |
+| 4 | `attention` | Q descriptor | grouped-query attention output |
+| 5 | `attention_output_projection` | per-head output | hidden-sized attention result |
+| 6 | `attention_residual_add` | attention result and block input | first residual sum |
+| 7 | `post_attention_norm` | first residual sum | RMS-normalized activation |
+| 8 | `mlp` | normalized activation | `down`, `SiLU`, `gate`, and `up`, fused |
+| 9 | `mlp_residual_add` | MLP result and first residual | block output |
+
+Two explicit `fork2` processes handle the residual connections, registering both consumers with the runtime before forwarding to either. The MLP stays a single fused process so its intermediates remain internal.
+
+### Stage Protocol & Runtime Store
+
+Every compute stage runs a `receive -> compute -> commit -> send` loop, with a `transfer_buffer` (configured link delay) and a single-slot `input_memory` reference buffer sitting in front of every compute input:
+
+```text
+loop:
+  id_in  = recv(in_port)          // wait for incoming artifact ID
+  h      = compute(comp_id, id_in) // run PyTorch module in external runtime
+  id_out = commit(comp_id, h)     // store output tensor, get fresh ID
+  send(out_port, id_out)          // forward ID to downstream buffer
+```
+
+- **Artifact store & journal:** Each 32-bit ID resolves to an immutable record (run, request, invocation, phase, start position, sequence length, producer, port, parent IDs, payload kind, and tensor handles). All receives, computes, commits, forks, transfers, KV reads, and failures are logged in an append-only journal. Because `actsim` logs failed CHP assertions without halting, the bridge records every failure and fails the final sink check if any occurred.
+- **Join safety:** For the two residual-add joins, the runtime rejects any input pair whose `(run, request, invocation, start position, sequence length)` do not match.
+- **Separate KV state:** KV state is keyed by `(run, request, layer)` and mutated only when `cache_update` commits, checking that the append starts at the cache's current valid length so each position is appended once. Although `cache_update` retains K and V snapshots on its artifact for reference checking, only Q travels on the channel to `attention`; `attention` verifies the cache version and length on its query token and reads K and V from KV state over the KV port. Model weights stay resident at their processes and are not retransmitted.
+
+## Links & Modeled Traffic
+
+To separate numerical verification from hardware modeling, payloads are priced independently of host FP32 storage. In `config/traffic.json`, floating-point payloads use 16-bit bfloat16 (matching the Qwen3 checkpoint) and token IDs use 64 bits. Forked activations count once per consumer.
+
+| Payload | Modeled size (bits, batch 1, sequence length `S`) |
+| --- | --- |
+| Token ID | `S * 64` |
+| Hidden state | `S * 1024 * 16` |
+| QKV bundle (projection or head layout) | `S * (2048 + 1024 + 1024) * 16` |
+| Attention Q descriptor (K, V in cache) | `16 * S * 128 * 16` |
+| Logits (last position only) | `151936 * 16` |
+
+KV cache reads are priced separately. After an invocation starting at position `P` with length `S`, attention reads a cache of length `T = P + S`, totaling `2 * 8 * T * 128 * 16` bits per layer for K and V combined.
+
+In `config/timing.json`, all transfer buffers share one `(latency_ticks, bits_per_tick)` setting, and `kv_read` has its own. Delivering `B` bits takes `L + ceil(B / W)` ticks, rounded up to whole countdown steps of `2 * act_statement_delay` ticks. Retuning a link requires editing only `config/timing.json`, leaving the ACT graph untouched.
+
+- **Default settings:** `act_statement_delay = 10` ticks (`20` ticks per countdown step), `64` bits/tick and `0` added latency on both the transfer links and the KV port, and 1 slot per input port with `byte_capacity: null` in `config/memory.json`.
+- **Formula enforcement:** `scripts/query_traffic.py` evaluates these formulas without loading the checkpoint, and full `actsim` runs assert that every committed artifact's bit count, consumer count, and KV read length match.
+
+## Validation Results
+
+Both reference cases run prefill plus four cached decode steps through the full 28-layer ACT graph, matching the PyTorch reference at every stage and producing identical text:
 
 | Case | Prompt | ACT output (= reference) |
 | --- | --- | --- |
 | `capital` | `The capital of France is` | ` Paris. The capital of` |
 | `counting` | `One, two, three, four,` | ` five, six, seven` |
 
-Every intermediate tensor and every KV cache snapshot is bitwise equal to the
-reference, in prefill and in decode. The graph calls the same FP32 kernels on
-the same shapes.
+- **Numerical agreement:** Every intermediate tensor and KV cache snapshot is bitwise equal to the reference in both prefill and decode, and every layer's KV cache ends at length `prompt + 4`, version `5`. Prefill logits are within `2.6e-5` (the ACT LM head multiplies only the last position), and decode logits are bitwise equal to cached reference decode (and within `5e-5` of uncached full-prefix recomputation). Comparisons check elementwise `|act - ref| <= atol + rtol * |ref|` (`1e-5` for stages, `1e-4` for logits).
+- **Host runtime:** A 24-step `generate` run takes ~4 seconds of CPU wall time.
+- **Fault injection:** `tests/test_functional.py` verifies that a `1e-3` stage perturbation, duplicate cache append, excess delivery, mismatched join, stale cache version, uncharged KV read, missing token ID, and wrong-component commit are each rejected with context.
 
-- **Prefill logits** differ by at most 2.6e-5. The graph's LM head multiplies
-  only the last position; the reference multiplies all positions.
-- **Decode logits** are bitwise equal to the reference's cached decode. They are
-  within 5e-5 of a full-prefix recomputation without a cache.
-- **KV cache** in every layer ends at length prompt + 4, version 5: each
-  position was appended exactly once.
+A single full invocation consists of `341` channel deliveries and `28` KV cache reads. During decode, channel traffic stays flat at `1.45 MB` per step while KV reads grow linearly with context length `T` (`917,504 * T` bits across 28 layers):
 
-A custom 24-step generation (`generate`) takes about 4 seconds of host time.
+| Phase | `S` | `T` | Channel | KV read |
+| --- | --- | --- | --- | --- |
+| Decode | 1 | 1 | 1.45 MB | 0.11 MB |
+| Decode | 1 | 6 | 1.45 MB | 0.69 MB |
+| Decode | 1 | 8192 | 1.45 MB | 896 MiB |
+| Prefill | 5 | 5 | 6.06 MB | 0.57 MB |
+| Prefill | 8192 | 8192 | 9.43 GB | 896 MiB |
 
-A comparison passes when every element satisfies
-\(|act - ref| \le atol + rtol \cdot |ref|\): `1e-5` for stages and `1e-4` for
-logits. A bound scaled by the tensor's maximum would be too loose. Qwen3 hidden
-states have outlier channels near 6.5e3, while the median is about 0.1 to 2. The
-reference's own cached and full-prefix logits differ by up to 5e-5, which sets
-the scale for the logits tolerance.
+Under default link settings, each decode step takes ~`14,500` more simulation ticks than the one before (matching the `14,560` ticks predicted for one additional cached token across 28 layers).
 
-`tests/test_functional.py` shows the checks can fail. It confirms that a 1e-3
-perturbation of one stage's output is reported at that stage. It also confirms
-that a second append of the same cache positions, a token delivered beyond its
-registered consumers, a join of different invocations, a stale cache version, a
-missing token, and a commit by the wrong component are each rejected with
-context.
+## Limitations & Future Work
 
-**Decode loop.** `generation_controller` issues the prompt as invocation 0
-(prefill, positions 0 to S-1). After `lm_head`, the `select` stage takes the
-argmax. The controller receives that selected token and calls
-`qwen::continue_after`:
-
-- at the step limit or an EOS id (`151645`, `151643`), it calls
-  `qwen::finish_generate` and stops;
-- otherwise it calls `qwen::decode_input`, which publishes invocation k+1:
-  phase decode, the next position, sequence length 1, and the selected token
-  as input. It sends that token to the embedding.
-
-The first decode therefore consumes the generated token, not the last prompt
-token again. A request's next invocation cannot start until the previous
-selection arrives, so one request's tokens do not overlap in the graph.
-
-## Design
-
-**Wire tokens.** actsim external functions take and return one integer each.
-Structure and array arguments are rejected, so a token is a 32-bit id. `0` is
-never valid. The id resolves to an immutable artifact record: run, request,
-invocation, phase, position start, sequence length, producer instance
-(`layer.03.qkv_projection`), output port, parent token ids, payload kind,
-tensor handles, shapes, dtype, bytes.
-
-**Component ids.** Each compute process is `stage1<CID>` or `stage2<CID>`, with
-`CID = layer * 16 + op` from `config/stage_map.json`. The embedding, final norm,
-and LM head use layer 28.
-
-**Compute then commit.** A stage calls `qwen::compute` (computes into a private
-pending result), then `qwen::commit` (publishes an immutable artifact and logs
-it), and only then sends the token. Both return values are asserted.
-
-**Input memory.** Every compute input port, including both join ports, has an
-`input_memory`: one slot of token references, with blocking handoff. Dequeue
-frees the slot; it does not move or copy the tensor, which stays in the store.
-
-**Transfer buffers.** A `transfer_buffer` sits in front of every input memory,
-the layer sink, and the controller's input, after any fork, so each delivery
-crosses its own link. It holds the token for
-`latency_ticks + ceil(modeled_bits / bits_per_tick)` ticks
-(`config/timing.json`), rounded up to whole 20-tick countdown steps, then
-passes it on. The report's `transfer` section sums link-busy ticks per
-invocation and fails the run unless every token crossed a link once per
-registered consumer.
-
-**KV reads.** Attention (`attention_stage`) reads K and V before it computes.
-It counts down `kv_read` ticks for the whole cache after this invocation's
-append, `2 * kv_heads * cache_length * head_dim * 16` bits, using the
-`kv_read` port in `config/timing.json`. Attention refuses to compute unless
-that read was charged and matches the cache it actually reads, so decode steps
-get slower as the cache grows.
-
-**Forks and joins.** `fork2` registers two consumers before sending to either.
-Each compute counts down the consumers of the tokens it reads, and a token read
-more times than registered is an error. Joins require equal
-`(run, request, invocation, position start, sequence length)`.
-
-**KV state.** It is separate from the artifact table and keyed by
-`(run, request, layer)`. It changes only at the `cache_update` commit. A commit
-fails unless it starts at the current valid length, so each position is
-appended exactly once. Attention checks the cache version and valid length
-carried by its query token.
-
-**Components.** They call the loaded model's modules: `input_layernorm`,
-`q_proj`/`k_proj`/`v_proj`, `q_norm`/`k_norm`, `rotary_emb` and
-`apply_rotary_pos_emb`, `eager_attention_forward`, `o_proj`,
-`post_attention_layernorm`, `mlp`, `norm`, and `lm_head`. The only attention
-code written here is the causal mask.
-
-**Reference capture.** It uses forward hooks, plus a wrapper around
-transformers' module-level `eager_attention_forward`. The wrapper records
-post-RoPE Q, the cache K/V attention actually read, and the pre-`o_proj`
-output, while the pinned implementation still does the computation.
-
-## Limitations
-
-- The journal records host wall time. Simulation time is in `actsim.log`. At
-  actsim's default 10 ticks per statement and 64 bits per tick on every link
-  and the KV port, a 5-token prefill takes about 779,000 ticks and the first
-  decode step about 277,000, growing by about 14,500 per step as the cache
-  grows. A tick is not a hardware time.
-- All artifacts are kept for the whole run, so tensors are never reclaimed.
-  Retention is about 10 to 16 MiB per 5 to 8 token prefill. Consumer counts are
-  tracked and checked at the end of the run.
-- `input_memory` is one slot per port. `config/memory.json` sets `byte_capacity`
-  to null.
-- A failed CHP `assert` is logged, and simulation continues. The bridge records
-  every failure, and the sink's final check fails if any occurred.
-- Batch size 1, one request, short unpadded prompts. No checked prompt stops on
-  an EOS id inside its step limit.
+- **Uncalibrated ticks & weight reads:** `journal.jsonl` records host wall time and `actsim.log` records simulation ticks; neither is calibrated to real hardware time yet. Parameter weights stay resident at each process and are not yet charged on a dedicated weight port.
+- **Single request, batch 1:** Runtime identity and join keys already include a request ID, but all verified runs use a single request at batch size `1` with short unpadded prompts. Interleaving multiple concurrent requests is needed to expose pipeline occupancy across dedicated stages.
+- **No tensor reclamation:** All artifacts remain in memory for the full run (~10–16 MiB for a 5–8 token prefill); consumer counts are tracked and checked at completion.
+- **Other widths and models:** The functional backend runs in FP32 on CPU while traffic is priced in bfloat16. Extending the topology to GPU/bfloat16 execution, larger batches, or mixture-of-experts models (router + active experts) is left as future work.

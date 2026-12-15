@@ -110,7 +110,7 @@ bool ensure_runtime() {
   return true;
 }
 
-expr_res out_of(unsigned long value) {
+expr_res make_result(unsigned long value) {
   expr_res out;
   out.v = value;
   out.width = 32;
@@ -150,13 +150,13 @@ expr_res call_checked(const char *name, int expect, int argc, expr_res *args) {
   if (argc != expect || (expect > 0 && args == nullptr)) {
     std::fprintf(stderr, "qwen bridge: %s expects %d argument%s\n", name, expect,
                  expect == 1 ? "" : "s");
-    return out_of(0);
+    return make_result(0);
   }
-  unsigned long buf[8];
+  unsigned long arg_values[8];
   for (int i = 0; i < argc; i++) {
-    buf[i] = args[i].v;
+    arg_values[i] = args[i].v;
   }
-  return out_of(py_call(name, buf, argc));
+  return make_result(py_call(name, arg_values, argc));
 }
 
 }  // namespace

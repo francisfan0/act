@@ -55,40 +55,40 @@ class Recorder:
         self.handles.append(module.register_forward_pre_hook(hook, with_kwargs=True))
 
     def __enter__(self):
-        m = self.model.model
-        self._out(m.embed_tokens, "embed")
-        for i, layer in enumerate(m.layers):
-            p = f"layers.{i}."
+        backbone = self.model.model
+        self._out(backbone.embed_tokens, "embed")
+        for layer_idx, layer in enumerate(backbone.layers):
+            layer_prefix = f"layers.{layer_idx}."
             attn = layer.self_attn
-            self._in(layer, p + "input")
-            self._out(layer, p + "layer_out")
-            self._out(layer.input_layernorm, p + "input_norm")
-            self._out(attn.q_proj, p + "q_proj")
-            self._out(attn.k_proj, p + "k_proj")
-            self._out(attn.v_proj, p + "v_proj")
-            self._in(attn.o_proj, p + "attn_core")
-            self._out(attn.o_proj, p + "attn_out")
-            self._in(layer.post_attention_layernorm, p + "resid1")
-            self._out(layer.post_attention_layernorm, p + "post_norm")
-            self._out(layer.mlp, p + "mlp_out")
-        self._out(m.norm, "final_norm")
+            self._in(layer, layer_prefix + "input")
+            self._out(layer, layer_prefix + "layer_out")
+            self._out(layer.input_layernorm, layer_prefix + "input_norm")
+            self._out(attn.q_proj, layer_prefix + "q_proj")
+            self._out(attn.k_proj, layer_prefix + "k_proj")
+            self._out(attn.v_proj, layer_prefix + "v_proj")
+            self._in(attn.o_proj, layer_prefix + "attn_core")
+            self._out(attn.o_proj, layer_prefix + "attn_out")
+            self._in(layer.post_attention_layernorm, layer_prefix + "resid1")
+            self._out(layer.post_attention_layernorm, layer_prefix + "post_norm")
+            self._out(layer.mlp, layer_prefix + "mlp_out")
+        self._out(backbone.norm, "final_norm")
 
-        orig = self._orig_attn
+        orig_attn = self._orig_attn
 
         def wrapped(module, query, key, value, attention_mask, scaling, dropout=0.0, **kwargs):
-            p = f"layers.{module.layer_idx}."
-            self._put(p + "q_rope", query)
-            self._put(p + "k_cache", key)
-            self._put(p + "v_cache", value)
-            return orig(module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs)
+            layer_prefix = f"layers.{module.layer_idx}."
+            self._put(layer_prefix + "q_rope", query)
+            self._put(layer_prefix + "k_cache", key)
+            self._put(layer_prefix + "v_cache", value)
+            return orig_attn(module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs)
 
         modeling_qwen3.eager_attention_forward = wrapped
         return self
 
     def __exit__(self, *exc):
         modeling_qwen3.eager_attention_forward = self._orig_attn
-        for h in self.handles:
-            h.remove()
+        for handle in self.handles:
+            handle.remove()
         self.handles.clear()
 
 
@@ -131,20 +131,20 @@ def capture_case(model, tokenizer, case: dict) -> dict:
                 )
             cache = cached.past_key_values
             full = model(input_ids=seq, use_cache=False)
-            lc = _cpu(cached.logits[:, -1, :])
-            lf = _cpu(full.logits[:, -1, :])
-            tensors[prefix + "logits_last"] = lc
-            tensors[prefix + "logits_full_prefix"] = lf
+            cached_logits = _cpu(cached.logits[:, -1, :])
+            full_logits = _cpu(full.logits[:, -1, :])
+            tensors[prefix + "logits_last"] = cached_logits
+            tensors[prefix + "logits_full_prefix"] = full_logits
             steps.append({
                 "position": pos,
                 "input_token": next_tok,
-                "logits_cached": lc,
-                "logits_full_prefix": lf,
-                "max_abs_cached_vs_full": float((lc - lf).abs().max()),
-                "greedy_cached": int(lc.argmax()),
-                "greedy_full_prefix": int(lf.argmax()),
+                "logits_cached": cached_logits,
+                "logits_full_prefix": full_logits,
+                "max_abs_cached_vs_full": float((cached_logits - full_logits).abs().max()),
+                "greedy_cached": int(cached_logits.argmax()),
+                "greedy_full_prefix": int(full_logits.argmax()),
             })
-            next_tok = int(lc.argmax())
+            next_tok = int(cached_logits.argmax())
         out["decode"] = steps
         out["generated_ids"] = [s["greedy_cached"] for s in steps]
         out["first_generated_id"] = int(logits[0, -1].argmax())
@@ -187,9 +187,9 @@ def manifest(case: dict, cap: dict, tokenizer) -> dict:
 
 def main() -> int:
     cases = {c["name"]: c for c in load_json("prompts.json")["cases"]}
-    ap = argparse.ArgumentParser()
-    ap.add_argument("cases", nargs="*", default=list(cases))
-    args = ap.parse_args()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("cases", nargs="*", default=list(cases))
+    args = parser.parse_args()
 
     torch.set_grad_enabled(False)
     model, tokenizer = load_model()
@@ -198,18 +198,18 @@ def main() -> int:
             print(f"unknown case {name}; known: {', '.join(cases)}", file=sys.stderr)
             return 2
         case = cases[name]
-        cap = capture_case(model, tokenizer, case)
+        captured = capture_case(model, tokenizer, case)
         out_dir = RUNS / name
         out_dir.mkdir(parents=True, exist_ok=True)
-        torch.save(cap, out_dir / "capture.pt")
-        man = manifest(case, cap, tokenizer)
+        torch.save(captured, out_dir / "capture.pt")
+        run_manifest = manifest(case, captured, tokenizer)
         with open(out_dir / "manifest.json", "w") as f:
-            json.dump(man, f, indent=2)
-        print(f"{name}: {man['prompt_length']} prompt tokens, greedy {man['greedy_text']!r}, "
-              f"{man['tensor_bytes'] / 2**20:.1f} MiB captured -> {out_dir}")
-        for s in man["decode_checks"]:
-            print(f"  decode pos {s['position']}: cached vs full-prefix max abs {s['max_abs_cached_vs_full']:.3e}, "
-                  f"greedy {s['greedy_cached']} / {s['greedy_full_prefix']}")
+            json.dump(run_manifest, f, indent=2)
+        print(f"{name}: {run_manifest['prompt_length']} prompt tokens, greedy {run_manifest['greedy_text']!r}, "
+              f"{run_manifest['tensor_bytes'] / 2**20:.1f} MiB captured -> {out_dir}")
+        for step in run_manifest["decode_checks"]:
+            print(f"  decode pos {step['position']}: cached vs full-prefix max abs {step['max_abs_cached_vs_full']:.3e}, "
+                  f"greedy {step['greedy_cached']} / {step['greedy_full_prefix']}")
     return 0
 
 

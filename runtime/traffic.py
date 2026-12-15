@@ -102,10 +102,14 @@ def load_link(section: str = "transfer") -> Link:
     return link
 
 
+def _ceil_div(numerator: int, denominator: int) -> int:
+    return (numerator + denominator - 1) // denominator
+
+
 # returns (countdown steps, simulated ticks) for one link delivery
 def transfer_time(bits: int, link: Link) -> tuple[int, int]:
-    ticks = link.latency_ticks + -(-bits // link.bits_per_tick)
-    steps = -(-ticks // link.ticks_per_step)
+    ticks = link.latency_ticks + _ceil_div(bits, link.bits_per_tick)
+    steps = _ceil_div(ticks, link.ticks_per_step)
     return steps, steps * link.ticks_per_step
 
 
@@ -119,23 +123,23 @@ def _encoding_name(arch: Arch, kind: str) -> str:
 
 # maps payload name -> list of (tensor name, kind, shape fn)
 def _rules(arch: Arch) -> dict[str, list[tuple]]:
-    h, d = arch.hidden, arch.head_dim
-    nq, nkv, vocab = arch.heads, arch.kv_heads, arch.vocab
-    qw, kvw = arch.q_width, arch.kv_width
+    hidden, head_dim = arch.hidden, arch.head_dim
+    num_heads, num_kv_heads, vocab = arch.heads, arch.kv_heads, arch.vocab
+    q_width, kv_width = arch.q_width, arch.kv_width
     return {
-        "hidden": [("hidden", FLOAT, lambda b, s: (b, s, h))],
+        "hidden": [("hidden", FLOAT, lambda b, s: (b, s, hidden))],
         "qkv_proj": [
-            ("q", FLOAT, lambda b, s: (b, s, qw)),
-            ("k", FLOAT, lambda b, s: (b, s, kvw)),
-            ("v", FLOAT, lambda b, s: (b, s, kvw)),
+            ("q", FLOAT, lambda b, s: (b, s, q_width)),
+            ("k", FLOAT, lambda b, s: (b, s, kv_width)),
+            ("v", FLOAT, lambda b, s: (b, s, kv_width)),
         ],
         "qkv_heads": [
-            ("q", FLOAT, lambda b, s: (b, nq, s, d)),
-            ("k", FLOAT, lambda b, s: (b, nkv, s, d)),
-            ("v", FLOAT, lambda b, s: (b, nkv, s, d)),
+            ("q", FLOAT, lambda b, s: (b, num_heads, s, head_dim)),
+            ("k", FLOAT, lambda b, s: (b, num_kv_heads, s, head_dim)),
+            ("v", FLOAT, lambda b, s: (b, num_kv_heads, s, head_dim)),
         ],
-        "q_descriptor": [("q", FLOAT, lambda b, s: (b, nq, s, d))],
-        "attn_heads": [("hidden_heads", FLOAT, lambda b, s: (b, s, qw))],
+        "q_descriptor": [("q", FLOAT, lambda b, s: (b, num_heads, s, head_dim))],
+        "attn_heads": [("hidden_heads", FLOAT, lambda b, s: (b, s, q_width))],
         "logits": [("logits", FLOAT, lambda b, s: (b, vocab))],
         "token_id": [("token_id", TOKEN, lambda b, s: (b,))],
         "input_ids": [("input_ids", TOKEN, lambda b, s: (b, s))],
@@ -213,10 +217,10 @@ def account(port: str, tensors: dict, seq: int, arch: Arch | None = None) -> dic
 # verify K/V cache element counts and return KV read bits
 def check_kv_cache(batch: int, cache_len: int, k_numel: int, v_numel: int, arch: Arch | None = None) -> int:
     arch = arch or load_arch()
-    one = batch * arch.kv_heads * cache_len * arch.head_dim
-    if k_numel != one or v_numel != one:
+    expected_per_tensor = batch * arch.kv_heads * cache_len * arch.head_dim
+    if k_numel != expected_per_tensor or v_numel != expected_per_tensor:
         raise TrafficError(f"KV cache has K {k_numel} and V {v_numel} elements, "
-                           f"formula {one} each for batch {batch} cache length {cache_len}")
+                           f"formula {expected_per_tensor} each for batch {batch} cache length {cache_len}")
     return kv_read_bits(batch, cache_len, arch)
 
 
@@ -240,18 +244,17 @@ def _edge(src: str, dst: str, payload: str, batch: int, seq: int, arch: Arch) ->
 
 
 def _internal(prefix: str, batch: int, seq: int, arch: Arch) -> list[dict]:
-    p = prefix
     pairs = (
-        (f"{p}.input_norm", f"{p}.qkv_projection", "hidden"),
-        (f"{p}.qkv_projection", f"{p}.qk_norm_rope", "qkv_proj"),
-        (f"{p}.qk_norm_rope", f"{p}.cache_update", "qkv_heads"),
-        (f"{p}.cache_update", f"{p}.attention", "q_descriptor"),
-        (f"{p}.attention", f"{p}.attention_output_projection", "attn_heads"),
-        (f"{p}.attention_output_projection", f"{p}.attention_residual_add", "hidden"),
-        (f"{p}.attention_residual_add", f"{p}.post_attention_norm", "hidden"),
-        (f"{p}.attention_residual_add", f"{p}.mlp_residual_add", "hidden"),
-        (f"{p}.post_attention_norm", f"{p}.mlp", "hidden"),
-        (f"{p}.mlp", f"{p}.mlp_residual_add", "hidden"),
+        (f"{prefix}.input_norm", f"{prefix}.qkv_projection", "hidden"),
+        (f"{prefix}.qkv_projection", f"{prefix}.qk_norm_rope", "qkv_proj"),
+        (f"{prefix}.qk_norm_rope", f"{prefix}.cache_update", "qkv_heads"),
+        (f"{prefix}.cache_update", f"{prefix}.attention", "q_descriptor"),
+        (f"{prefix}.attention", f"{prefix}.attention_output_projection", "attn_heads"),
+        (f"{prefix}.attention_output_projection", f"{prefix}.attention_residual_add", "hidden"),
+        (f"{prefix}.attention_residual_add", f"{prefix}.post_attention_norm", "hidden"),
+        (f"{prefix}.attention_residual_add", f"{prefix}.mlp_residual_add", "hidden"),
+        (f"{prefix}.post_attention_norm", f"{prefix}.mlp", "hidden"),
+        (f"{prefix}.mlp", f"{prefix}.mlp_residual_add", "hidden"),
     )
     return [_edge(src, dst, payload, batch, seq, arch) for src, dst, payload in pairs]
 
@@ -375,8 +378,8 @@ def query_generation(batch: int, prompt_len: int, decode_steps: int, arch: Arch 
     for step in range(1, decode_steps + 1):
         full.append(query_invocation(batch, 1, prompt_len + step, phase="decode",
                                      invocation_id=step, arch=arch))
-    keep = ("invocation_id", "phase", "batch", "sequence_length", "cache_length", "position_start",
-            "channel_bits", "channel_bytes", "kv_read_bits", "kv_read_bytes", "total_bits", "total_bytes")
+    summary_fields = ("invocation_id", "phase", "batch", "sequence_length", "cache_length", "position_start",
+                      "channel_bits", "channel_bytes", "kv_read_bits", "kv_read_bytes", "total_bits", "total_bytes")
     channel = sum(inv["channel_bits"] for inv in full)
     kv = sum(inv["kv_read_bits"] for inv in full)
     return {
@@ -385,7 +388,7 @@ def query_generation(batch: int, prompt_len: int, decode_steps: int, arch: Arch 
         "decode_steps": decode_steps,
         "layers": arch.layers,
         "encoding": _encoding(arch),
-        "invocations": [{key: inv[key] for key in keep} for inv in full],
+        "invocations": [{key: inv[key] for key in summary_fields} for inv in full],
         "prefill": full[0],
         "decode": full[1] if len(full) > 1 else None,
         "channel_bits": channel,
@@ -440,34 +443,34 @@ def collapse_hops(edges: list[dict], kv_reads: list[dict]) -> list[dict]:
 # compare one invocation's committed artifacts against expected traffic
 def check_records(records: list[dict], expected: dict) -> list[str]:
     problems = []
-    by: dict[str, dict] = {}
+    by_producer: dict[str, dict] = {}
     for rec in records:
         producer = rec["producer"]
-        if producer in by:
+        if producer in by_producer:
             problems.append(f"duplicate producer {producer}")
-        by[producer] = rec
-    counts = Counter(edge["src"] for edge in expected["edges"])
-    missing = set(counts) - set(by)
-    extra = set(by) - set(counts)
+        by_producer[producer] = rec
+    expected_deliveries = Counter(edge["src"] for edge in expected["edges"])
+    missing = set(expected_deliveries) - set(by_producer)
+    extra = set(by_producer) - set(expected_deliveries)
     if missing:
         problems.append(f"missing producers: {sorted(missing)}")
     if extra:
         problems.append(f"unexpected producers: {sorted(extra)}")
     seen = set()
     for edge in expected["edges"]:
-        rec = by.get(edge["src"])
+        rec = by_producer.get(edge["src"])
         if rec is None or edge["src"] in seen:
             continue
         seen.add(edge["src"])
         if rec["modeled_bits"] != edge["bits"]:
             problems.append(f"{edge['src']}: commit modeled_bits {rec['modeled_bits']}, "
                             f"formula {edge['bits']} ({edge['payload']})")
-    for src, n in counts.items():
-        rec = by.get(src)
-        if rec is not None and rec["deliveries"] != n:
-            problems.append(f"{src}: delivered to {rec['deliveries']} consumers, formula {n}")
+    for src, expected_count in expected_deliveries.items():
+        rec = by_producer.get(src)
+        if rec is not None and rec["deliveries"] != expected_count:
+            problems.append(f"{src}: delivered to {rec['deliveries']} consumers, formula {expected_count}")
     for read in expected["kv_reads"]:
-        rec = by.get(read["dst"])
+        rec = by_producer.get(read["dst"])
         if rec is None:
             problems.append(f"no artifact for KV reader {read['dst']}")
             continue

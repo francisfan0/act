@@ -34,12 +34,12 @@ def print_checks(by_stage: dict[str, dict]) -> None:
 
 
 # per-invocation sim ticks parsed from ctl/sink log lines
-def sim_ticks(log: str, n: int) -> list[int | None]:
+def sim_ticks(log: str, num_invocations: int) -> list[int | None]:
     ends = [int(m.group(1)) for m in re.finditer(
         r"^\[\s*(\d+)\] <(?:ctl|sink)>\s+(?:decode invocation|generation finished|layer validation passed)",
         log, re.M)]
-    if len(ends) != n:
-        return [None] * n
+    if len(ends) != num_invocations:
+        return [None] * num_invocations
     start = 0
     spans = []
     for end in ends:
@@ -91,33 +91,33 @@ def main(argv: list[str]) -> int:
         print("\n".join(problems), file=sys.stderr)
         return 1
 
-    r = json.loads(report_path.read_text())
-    print(f"run {r['run_id']} ({r['mode']}, case {r['case']})")
+    report = json.loads(report_path.read_text())
+    print(f"run {report['run_id']} ({report['mode']}, case {report['case']})")
 
-    tr, xf = r.get("traffic"), r.get("transfer")
-    if tr:
-        for problem in tr.get("problems", []):
+    traffic, transfer = report.get("traffic"), report.get("transfer")
+    if traffic:
+        for problem in traffic.get("problems", []):
             problems.append(f"traffic: {problem}")
-    if xf:
-        for problem in xf["problems"][:5]:
+    if transfer:
+        for problem in transfer["problems"][:5]:
             problems.append(f"transfer: {problem}")
-    if tr and xf:
-        spans = sim_ticks(log, len(tr["invocations"]))
+    if traffic and transfer:
+        spans = sim_ticks(log, len(traffic["invocations"]))
         print(f"{'inv':>4} {'phase':8} {'S':>4} {'cache':>5} {'channel bits':>16} {'kv-read bits':>16} "
               f"{'total bits':>16} {'sim ticks':>12}")
-        for inv, span in zip(tr["invocations"], spans):
+        for inv, span in zip(traffic["invocations"], spans):
             ticks = f"{span:12,}" if span is not None else f"{'':>12}"
             print(f"{inv['invocation_id']:4} {inv['phase']:8} {inv['sequence_length']:4} {inv['cache_length']:5} "
                   f"{inv['channel_bits']:16,} {inv['kv_read_bits']:16,} {inv['total_bits']:16,} {ticks}")
         total_ticks = f"{sum(spans):12,}" if all(span is not None for span in spans) else f"{'':>12}"
-        print(f"{'all':4} {'':8} {'':4} {'':5} {tr['channel_bits']:16,} {tr['kv_read_bits']:16,} "
-              f"{tr['total_bits']:16,} {total_ticks}")
-        link, port = xf["link"], xf["kv_port"]
+        print(f"{'all':4} {'':8} {'':4} {'':5} {traffic['channel_bits']:16,} {traffic['kv_read_bits']:16,} "
+              f"{traffic['total_bits']:16,} {total_ticks}")
+        link, port = transfer["link"], transfer["kv_port"]
         print(f"rates: links {link['bits_per_tick']} bits/tick + {link['latency_ticks']} latency, "
               f"KV port {port['bits_per_tick']} bits/tick + {port['latency_ticks']} latency")
-        print_hops(tr["invocations"])
+        print_hops(traffic["invocations"])
 
-    rows = r["rows"]
+    rows = report["rows"]
     by_stage = stage_rows(rows)
     failed = [row for row in by_stage.values() if not row["ok"]]
     if args.checks:
@@ -132,21 +132,23 @@ def main(argv: list[str]) -> int:
     else:
         print("numerics: nothing compared")
 
-    g = r.get("generation")
-    if g:
-        verdict = "no reference" if g["agree"] is None else ("matches reference" if g["agree"] else "DIFFERS")
-        print(f"prompt {g['prompt']!r} ({len(g['prompt_ids'])} tokens) -> {g['text']!r} ({verdict})")
-        c = g["cache_expected"]
-        if c["mismatched"]:
-            print(f"KV cache: {len(c['mismatched'])} of {c['layers']} layers differ from "
-                  f"length {c['valid_length']} version {c['version']}")
-    for f in r["failures"]:
-        problems.append(f"bridge failure: {f}")
-    if r["unconsumed_artifacts"]:
-        problems.append(f"unconsumed artifacts: {r['unconsumed_artifacts'][:5]}")
-    if r["uncommitted_handles"]:
-        problems.append(f"uncommitted handles: {r['uncommitted_handles'][:5]}")
-    if not r["ok"]:
+    generation = report.get("generation")
+    if generation:
+        verdict = "no reference" if generation["agree"] is None else (
+            "matches reference" if generation["agree"] else "DIFFERS")
+        print(f"prompt {generation['prompt']!r} ({len(generation['prompt_ids'])} tokens) -> "
+              f"{generation['text']!r} ({verdict})")
+        cache_info = generation["cache_expected"]
+        if cache_info["mismatched"]:
+            print(f"KV cache: {len(cache_info['mismatched'])} of {cache_info['layers']} layers differ from "
+                  f"length {cache_info['valid_length']} version {cache_info['version']}")
+    for failure in report["failures"]:
+        problems.append(f"bridge failure: {failure}")
+    if report["unconsumed_artifacts"]:
+        problems.append(f"unconsumed artifacts: {report['unconsumed_artifacts'][:5]}")
+    if report["uncommitted_handles"]:
+        problems.append(f"uncommitted handles: {report['uncommitted_handles'][:5]}")
+    if not report["ok"]:
         problems.append("report marked not ok")
     if problems:
         print("\n".join(problems), file=sys.stderr)

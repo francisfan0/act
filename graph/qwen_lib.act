@@ -20,22 +20,22 @@ namespace qwen {
 // one-slot token buffer, sender blocks until free (tensor stays in the store)
 defproc input_memory(chan?(int<32>) I; chan!(int<32>) O)
 {
-  int<32> t;
+  int<32> tok;
   chp {
-    *[ I?t; O!t ]
+    *[ I?tok; O!tok ]
   }
 }
 
 // link delay buffer using config/timing.json, returns countdown + 1 so 0 means error
 defproc transfer_buffer(chan?(int<32>) I; chan!(int<32>) O)
 {
-  int<32> t, n;
+  int<32> tok, steps;
   chp {
-    *[ I?t;
-       n := qwen::transfer(t);
-       assert(n != 0, "transfer failed for token ", t);
-       *[ n > 1 -> n := n - 1 ];
-       O!t
+    *[ I?tok;
+       steps := qwen::transfer(tok);
+       assert(steps != 0, "transfer failed for token ", tok);
+       *[ steps > 1 -> steps := steps - 1 ];
+       O!tok
     ]
   }
 }
@@ -43,12 +43,12 @@ defproc transfer_buffer(chan?(int<32>) I; chan!(int<32>) O)
 // fan-out that registers both consumers before sending
 defproc fork2(chan?(int<32>) I; chan!(int<32>) A, B)
 {
-  int<32> t, ok;
+  int<32> tok, ok;
   chp {
-    *[ I?t;
-       ok := qwen::fork(t, 2);
-       assert(ok = 1, "fork registration failed for token ", t);
-       A!t, B!t
+    *[ I?tok;
+       ok := qwen::fork(tok, 2);
+       assert(ok = 1, "fork registration failed for token ", tok);
+       A!tok, B!tok
     ]
   }
 }
@@ -56,14 +56,14 @@ defproc fork2(chan?(int<32>) I; chan!(int<32>) A, B)
 template<pint CID>
 defproc stage1(chan?(int<32>) I; chan!(int<32>) O)
 {
-  int<32> t, h, o;
+  int<32> tok, handle, out_tok;
   chp {
-    *[ I?t;
-       h := qwen::compute1(CID, t);
-       assert(h != 0, "compute failed in component ", CID);
-       o := qwen::commit(CID, h);
-       assert(o != 0, "commit failed in component ", CID);
-       O!o
+    *[ I?tok;
+       handle := qwen::compute1(CID, tok);
+       assert(handle != 0, "compute failed in component ", CID);
+       out_tok := qwen::commit(CID, handle);
+       assert(out_tok != 0, "commit failed in component ", CID);
+       O!out_tok
     ]
   }
 }
@@ -72,17 +72,17 @@ defproc stage1(chan?(int<32>) I; chan!(int<32>) O)
 template<pint CID>
 defproc attention_stage(chan?(int<32>) I; chan!(int<32>) O)
 {
-  int<32> t, n, h, o;
+  int<32> tok, steps, handle, out_tok;
   chp {
-    *[ I?t;
-       n := qwen::kv_read(t);
-       assert(n != 0, "KV read failed in component ", CID);
-       *[ n > 1 -> n := n - 1 ];
-       h := qwen::compute1(CID, t);
-       assert(h != 0, "compute failed in component ", CID);
-       o := qwen::commit(CID, h);
-       assert(o != 0, "commit failed in component ", CID);
-       O!o
+    *[ I?tok;
+       steps := qwen::kv_read(tok);
+       assert(steps != 0, "KV read failed in component ", CID);
+       *[ steps > 1 -> steps := steps - 1 ];
+       handle := qwen::compute1(CID, tok);
+       assert(handle != 0, "compute failed in component ", CID);
+       out_tok := qwen::commit(CID, handle);
+       assert(out_tok != 0, "commit failed in component ", CID);
+       O!out_tok
     ]
   }
 }
@@ -91,14 +91,14 @@ defproc attention_stage(chan?(int<32>) I; chan!(int<32>) O)
 template<pint CID>
 defproc stage2(chan?(int<32>) L, R; chan!(int<32>) O)
 {
-  int<32> l, r, h, o;
+  int<32> lhs, rhs, handle, out_tok;
   chp {
-    *[ L?l, R?r;
-       h := qwen::compute2(CID, l, r);
-       assert(h != 0, "join compute failed in component ", CID);
-       o := qwen::commit(CID, h);
-       assert(o != 0, "join commit failed in component ", CID);
-       O!o
+    *[ L?lhs, R?rhs;
+       handle := qwen::compute2(CID, lhs, rhs);
+       assert(handle != 0, "join compute failed in component ", CID);
+       out_tok := qwen::commit(CID, handle);
+       assert(out_tok != 0, "join commit failed in component ", CID);
+       O!out_tok
     ]
   }
 }
@@ -206,26 +206,26 @@ defproc layer_sink(chan?(int<32>) I)
 // runs prefill then loops single-token decode until EOS or step limit
 defproc generation_controller(chan!(int<32>) O; chan?(int<32>) I)
 {
-  int<32> ok, t, s, c;
+  int<32> ok, next_tok, selected, decision;
   bool running;
   chp {
     ok := qwen::init();
     assert(ok = 1, "bridge init failed");
-    t := qwen::source_prompt(1);
-    assert(t != 0, "prompt source failed");
-    O!t;
+    next_tok := qwen::source_prompt(1);
+    assert(next_tok != 0, "prompt source failed");
+    O!next_tok;
     running+;
     *[ running ->
-       I?s;
-       c := qwen::continue_after(s);
-       assert(c != 0, "controller decision failed for token ", s);
-       [ c = 1 ->
-           t := qwen::decode_input(s);
-           assert(t != 0, "decode input failed for token ", s);
-           log("decode invocation token ", t);
-           O!t
-       [] c = 2 ->
-           ok := qwen::finish_generate(s);
+       I?selected;
+       decision := qwen::continue_after(selected);
+       assert(decision != 0, "controller decision failed for token ", selected);
+       [ decision = 1 ->
+           next_tok := qwen::decode_input(selected);
+           assert(next_tok != 0, "decode input failed for token ", selected);
+           log("decode invocation token ", next_tok);
+           O!next_tok
+       [] decision = 2 ->
+           ok := qwen::finish_generate(selected);
            assert(ok = 1, "generation validation failed");
            log("generation finished");
            running-
