@@ -89,15 +89,7 @@ Two explicit `fork2` processes handle the residual connections, registering both
 
 ### Stage Protocol & Runtime Store
 
-Every compute stage runs a `receive -> compute -> commit -> send` loop, with a `transfer_buffer` (configured link delay) and a single-slot `input_memory` reference buffer sitting in front of every compute input:
-
-```text
-loop:
-  id_in  = recv(in_port)          // wait for incoming artifact ID
-  h      = compute(comp_id, id_in) // run PyTorch module in external runtime
-  id_out = commit(comp_id, h)     // store output tensor, get fresh ID
-  send(out_port, id_out)          // forward ID to downstream buffer
-```
+Every compute stage runs a `receive -> compute -> commit -> send` loop, with a `transfer_buffer` (configured link delay) and a single-slot `input_memory` reference buffer sitting in front of every compute input.
 
 - **Artifact store & journal:** Each 32-bit ID resolves to an immutable record (run, request, invocation, phase, start position, sequence length, producer, port, parent IDs, payload kind, and tensor handles). All receives, computes, commits, forks, transfers, KV reads, and failures are logged in an append-only journal. Because `actsim` logs failed CHP assertions without halting, the bridge records every failure and fails the final sink check if any occurred.
 - **Join safety:** For the two residual-add joins, the runtime rejects any input pair whose `(run, request, invocation, start position, sequence length)` do not match.
